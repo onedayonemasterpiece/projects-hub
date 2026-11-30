@@ -413,6 +413,40 @@ def _archive_source(sha: str, destination: Path) -> None:
             archive.unlink()
 
 
+def _reusable_release(sha: str) -> tuple[Path, Path] | None:
+    """Reuse only a ready release with identical dependency and PWA inputs."""
+    previous = _release_sha_from_link_target(
+        os.readlink(CURRENT_LINK) if CURRENT_LINK.is_symlink() else None
+    )
+    if not previous or previous == sha:
+        return None
+    donor = _safe_release_dir(previous)
+    python = donor / "venv/bin/python"
+    try:
+        state = json.loads((donor / ".release.json").read_text(encoding="utf-8"))
+        if (
+            state.get("sha") != previous
+            or state.get("status") != "ready"
+            or state.get("ai_resource_control_sha") != AI_RESOURCE_CONTROL_SHA
+            or not (donor / "source/web/dist/index.html").is_file()
+            or python.resolve() != Path("/usr/bin/python3").resolve()
+            or run(
+                ["git", "diff", "--name-only", previous, sha, "--", "pyproject.toml", "web"],
+                cwd=REPO_ROOT, timeout=30,
+            ).strip()
+        ):
+            return None
+        site = Path(run(
+            [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            timeout=30,
+        ).strip()).relative_to(donor / "venv")
+        if (donor / "venv" / site / "pip").is_dir():
+            return donor, site
+    except (OSError, ValueError, DeployError):
+        pass
+    return None
+
+
 def _build_release(sha: str) -> Path:
     RELEASES_ROOT.mkdir(parents=True, exist_ok=True)
     release = _safe_release_dir(sha)
@@ -430,20 +464,36 @@ def _build_release(sha: str) -> Path:
     source = release / "source"
     _archive_source(sha, source)
     venv = release / "venv"
-    run(["/usr/bin/python3", "-m", "venv", str(venv)], timeout=180)
     python = venv / "bin/python"
-    run(
-        [str(python), "-m", "pip", "install", str(source)],
-        timeout=360,
-        sensitive=True,
-    )
-    run(
-        [str(python), "-m", "pip", "install", AI_RESOURCE_CONTROL_URL],
-        timeout=360,
-        sensitive=True,
-    )
-    run(["/usr/local/bin/npm", "ci"], cwd=source / "web", timeout=360)
-    run(["/usr/local/bin/npm", "run", "build"], cwd=source / "web", timeout=360)
+    reuse = _reusable_release(sha)
+    if reuse:
+        donor, site = reuse
+        # Fresh interpreter/activation paths; copy installed libraries, not old
+        # venv entrypoints or application code. The new release owns its files.
+        run(["/usr/bin/python3", "-m", "venv", "--without-pip", str(venv)], timeout=180)
+        shutil.copytree(
+            donor / "venv" / site, venv / site, dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("projects_hub", "projects_hub-*.dist-info"),
+        )
+        run(
+            [str(python), "-m", "pip", "install", "--no-deps", "--no-cache-dir", str(source)],
+            timeout=360, sensitive=True,
+        )
+        shutil.copytree(donor / "source/web/dist", source / "web/dist")
+    else:
+        run(["/usr/bin/python3", "-m", "venv", str(venv)], timeout=180)
+        run(
+            [str(python), "-m", "pip", "install", str(source)],
+            timeout=360,
+            sensitive=True,
+        )
+        run(
+            [str(python), "-m", "pip", "install", AI_RESOURCE_CONTROL_URL],
+            timeout=360,
+            sensitive=True,
+        )
+        run(["/usr/local/bin/npm", "ci"], cwd=source / "web", timeout=360)
+        run(["/usr/local/bin/npm", "run", "build"], cwd=source / "web", timeout=360)
     if not (source / "web/dist/index.html").is_file():
         raise DeployError("PWA build did not produce web/dist/index.html")
     marker.write_text(
@@ -453,6 +503,7 @@ def _build_release(sha: str) -> Path:
                 "status": "ready",
                 "ai_resource_control_sha": AI_RESOURCE_CONTROL_SHA,
                 "built_at": int(time.time()),
+                **({"source_only_reused_dependency_release": reuse[0].name} if reuse else {}),
             },
             sort_keys=True,
         )
