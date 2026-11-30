@@ -288,3 +288,71 @@ def test_deploy_preserves_explicit_activated_bindings_only(tmp_path, monkeypatch
     assert 'UNRELATED_SECRET' not in service.read_text()
     deploy.write_runtime_environment('b'*40,tmp_path/'release2')
     assert {key: deploy._parse_env(service).get(key) for key in existing} == existing
+
+
+@pytest.mark.parametrize("changed_inputs", ["", "web/package-lock.json\n"])
+def test_source_only_release_reuses_only_unchanged_build_inputs(
+    tmp_path, monkeypatch, changed_inputs
+):
+    releases = tmp_path / "releases"
+    old_sha, new_sha = "a" * 40, "b" * 40
+    old = releases / old_sha
+    old_venv = old / "venv"
+    old_python = old_venv / "bin/python"
+    old_python.parent.mkdir(parents=True)
+    old_python.symlink_to("/usr/bin/python3")
+    relative_site = Path("lib/python3.14/site-packages")
+    old_site = old_venv / relative_site
+    (old_site / "pip").mkdir(parents=True)
+    (old_site / "dependency.py").write_text("installed dependency")
+    old_dist = old / "source/web/dist"
+    old_dist.mkdir(parents=True)
+    (old_dist / "index.html").write_text("accepted PWA")
+    (old / ".release.json").write_text(deploy.json.dumps({
+        "sha": old_sha, "status": "ready",
+        "ai_resource_control_sha": deploy.AI_RESOURCE_CONTROL_SHA,
+    }))
+    current = tmp_path / "current"
+    current.symlink_to(old)
+    monkeypatch.setattr(deploy, "RELEASES_ROOT", releases)
+    monkeypatch.setattr(deploy, "CURRENT_LINK", current)
+
+    def archive(sha, source):
+        (source / "web").mkdir(parents=True)
+    monkeypatch.setattr(deploy, "_archive_source", archive)
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:2] == ["git", "diff"]:
+            return changed_inputs
+        if argv[0] == str(old_python):
+            return str(old_site) + "\n"
+        if argv[:3] == ["/usr/bin/python3", "-m", "venv"]:
+            (Path(argv[-1]) / relative_site).mkdir(parents=True)
+        if argv[:3] == ["/usr/local/bin/npm", "run", "build"]:
+            dist = kwargs["cwd"] / "dist"
+            dist.mkdir()
+            (dist / "index.html").write_text("fresh PWA")
+        return ""
+
+    monkeypatch.setattr(deploy, "run", fake_run)
+    release = deploy._build_release(new_sha)
+    new_dist = release / "source/web/dist/index.html"
+    new_site = release / "venv" / relative_site
+    marker = deploy.json.loads((release / ".release.json").read_text())
+    npm_calls = [args for args in calls if args[0] == "/usr/local/bin/npm"]
+    pip_calls = [args for args in calls if args[1:4] == ["-m", "pip", "install"]]
+    if changed_inputs:
+        assert new_dist.read_text() == "fresh PWA"
+        assert len(npm_calls) == 2
+        assert len(pip_calls) == 2
+        assert "source_only_reused_dependency_release" not in marker
+    else:
+        assert new_dist.read_text() == "accepted PWA"
+        assert (new_site / "dependency.py").read_text() == "installed dependency"
+        assert not npm_calls
+        assert len(pip_calls) == 1 and "--no-deps" in pip_calls[0]
+        assert marker["source_only_reused_dependency_release"] == old_sha
+        (new_site / "dependency.py").write_text("new release")
+        assert (old_site / "dependency.py").read_text() == "installed dependency"
