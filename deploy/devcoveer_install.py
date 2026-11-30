@@ -501,16 +501,21 @@ def write_runtime_environment(sha: str, release: Path) -> bytes | None:
     private_write(PROVIDER_ENV, render_env(provider))
     ensure_session_secret()
     old_service = SERVICE_ENV.read_bytes() if SERVICE_ENV.is_file() else None
-    # Preserve only the explicitly activated private binding file, never import
-    # arbitrary host variables or implicitly enable a new integration.
+    # Retain explicitly activated product bindings from this service's own
+    # environment, never import arbitrary host variables or enable new integrations.
     prior_values = _parse_env(SERVICE_ENV) if old_service is not None else {}
-    voice_binding = {key: prior_values[key] for key in ("PROJECTS_HUB_VOICE_ANALYSIS_CONFIG_FILE",)
-                     if prior_values.get(key)}
+    binding_keys = (
+        "PROJECTS_HUB_VOICE_ANALYSIS_CONFIG_FILE",
+        "PROJECTS_HUB_GITHUB_APP_ID", "PROJECTS_HUB_GITHUB_APP_SLUG",
+        "PROJECTS_HUB_GITHUB_APP_PRIVATE_KEY_FILE", "PROJECTS_HUB_GITHUB_APP_WEBHOOK_SECRET_FILE",
+        "PROJECTS_HUB_RKB_CONFIG", "PROJECTS_HUB_RKB_EXPERT_PROJECT_ID",
+    )
+    bindings = {key: prior_values[key] for key in binding_keys if prior_values.get(key)}
     private_write(
         SERVICE_ENV,
         render_env(
             {
-                **voice_binding,
+                **bindings,
                 "PROJECTS_HUB_DATA_DIR": str(DATA_ROOT),
                 "PROJECTS_HUB_STATIC_DIR": str(release / "source/web/dist"),
                 "PROJECTS_HUB_SESSION_SECRET_FILE": str(SESSION_SECRET_FILE),
@@ -521,7 +526,7 @@ def write_runtime_environment(sha: str, release: Path) -> bytes | None:
                 "PROJECTS_HUB_SELF_DEVCOVEER_PROJECT": "projects-hub-owner",
                 "PROJECTS_HUB_DEV_AUTH": "1",
                 "PROJECTS_HUB_COOKIE_SECURE": "1",
-                "PROJECTS_HUB_LIVE_MODEL": "gemini-3.8-live",
+                "PROJECTS_HUB_LIVE_MODEL": prior_values.get("PROJECTS_HUB_LIVE_MODEL") or "gemini-3.8-live",
                 "PROJECTS_HUB_DEPLOY_SHA": sha,
                 "PROJECTS_HUB_LOG_FILE": str(BACKEND_LOG),
                 "PROJECTS_HUB_PORT": str(PORT),

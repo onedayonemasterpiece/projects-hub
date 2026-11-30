@@ -261,20 +261,30 @@ def test_incident_retention_preserves_all_release_history(tmp_path, monkeypatch)
     assert sorted(p.name for p in releases.iterdir()) == shas
 
 
-def test_deploy_preserves_only_explicit_voice_binding_file(tmp_path, monkeypatch):
+def test_deploy_preserves_explicit_activated_bindings_only(tmp_path, monkeypatch):
     for name in ('STATE_ROOT','DATA_ROOT','LOG_ROOT'):
         monkeypatch.setattr(deploy,name,tmp_path/name)
     host=tmp_path/'host.env'
     host.write_text('UNRELATED_SECRET=not-imported\n')
     service=tmp_path/'service.env'
-    service.write_text('PROJECTS_HUB_VOICE_ANALYSIS_CONFIG_FILE="/private/voice-analysis.json"\nUNRELATED_SECRET=not-preserved\n')
+    existing = {
+        "PROJECTS_HUB_VOICE_ANALYSIS_CONFIG_FILE": "/private/voice-analysis.json",
+        "PROJECTS_HUB_GITHUB_APP_ID": "42",
+        "PROJECTS_HUB_GITHUB_APP_SLUG": "fixture",
+        "PROJECTS_HUB_GITHUB_APP_PRIVATE_KEY_FILE": "/private/github.pem",
+        "PROJECTS_HUB_GITHUB_APP_WEBHOOK_SECRET_FILE": "/private/webhook",
+        "PROJECTS_HUB_RKB_CONFIG": "/private/rkb-reader.json",
+        "PROJECTS_HUB_RKB_EXPERT_PROJECT_ID": "project-fixture",
+        "PROJECTS_HUB_LIVE_MODEL": "gemini-3.8-live-extended-thinking",
+    }
+    service.write_text(deploy.render_env({**existing, "UNRELATED_SECRET": "not-preserved"}))
     monkeypatch.setattr(deploy,'HOST_ENV',host)
     monkeypatch.setattr(deploy,'SERVICE_ENV',service)
     monkeypatch.setattr(deploy,'PROVIDER_ENV',tmp_path/'provider.env')
     monkeypatch.setattr(deploy,'select_provider_environment',lambda values:{})
     monkeypatch.setattr(deploy,'ensure_session_secret',lambda:None)
     deploy.write_runtime_environment('a'*40,tmp_path/'release')
-    assert deploy._parse_env(service)['PROJECTS_HUB_VOICE_ANALYSIS_CONFIG_FILE']=='/private/voice-analysis.json'
+    assert {key: deploy._parse_env(service).get(key) for key in existing} == existing
     assert 'UNRELATED_SECRET' not in service.read_text()
     deploy.write_runtime_environment('b'*40,tmp_path/'release2')
-    assert deploy._parse_env(service)['PROJECTS_HUB_VOICE_ANALYSIS_CONFIG_FILE']=='/private/voice-analysis.json'
+    assert {key: deploy._parse_env(service).get(key) for key in existing} == existing
