@@ -218,6 +218,109 @@ async def test_computed_evidence_checkpoint_has_exact_committed_utterance_and_is
     finally:store.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_timeline", [False, True])
+async def test_cold_recall_of_corrected_question_uses_current_exact_evidence(tmp_path, native_timeline):
+    from projects_hub.live_adapter import ProjectsHubLiveAdapter
+    from projects_hub.live_resources import ConversationScope
+    from projects_hub.store import StoreError
+
+    first = "rkb:passage:v1:original"
+    corrected = "rkb:passage:v1:corrected"
+    question = "Когда начали строить собор?"
+    correction = "Нет, уточни официальное основание, по другой книге."
+    calls = []
+    revoked = False
+    link = str(uuid4())
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        fetching = body.get("operation") == "fetch"
+        if fetching and revoked:
+            return httpx.Response(403)
+        ident = body["id"] if fetching else corrected if body["query"] == correction else first
+        context = KnowledgeReadContext(body["request_id"], body["turn_generation"],
+                                       body["deadline_monotonic"], body["min_data_seq"])
+        result = ready(context)
+        result["evidence"][0].update(id=ident, text="Current evidence" if fetching else "Old evidence")
+        return httpx.Response(200, json=result)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        def factory(actor, workspace):
+            provider = RegionalKnowledgeHttpProvider(
+                endpoint=URL, service_id="projects-hub-reader", provider_tenant="ph.fixture",
+                token=TOKEN, credential_id=CREDENTIAL, credential_epoch=1,
+                binding=Delegation(actor, workspace, link, 1), current=lambda: True, client=client)
+            return RegionalKnowledgeAdapter(provider, actor, workspace)
+
+        store, actor, workspace, adapter, _, session = _live_context(tmp_path, factory)
+        session.id = "before-cold-restore"
+        session.state["_native_timeline"] = native_timeline
+        conversation_id = session.state["conversation_id"]
+        binding = ConversationScope(workspace, actor, conversation_id).resource_binding()
+        try:
+            for generation, speech in enumerate((question, correction), 1):
+                session.tool_feedback_generation = generation
+                session.audio_turn_generation = generation
+                adapter.input(session, {"activity_start": True})
+                adapter.input(session, {"audio_base64": base64.b64encode(b"\x01\x00"*320).decode()})
+                adapter.input(session, {"activity_end": True})
+                session.audio_end_sent_generation = generation
+                adapter.on_event(session, {"type": "input_transcript", "text": speech})
+                call = {"name": "knowledge_search", "id": f"search-{generation}", "args": {"query": speech}}
+                adapter.on_event(session, {"type": "tool_call", "calls": [call]})
+                result = await execute(adapter, session, call)
+                assert result["evidence"][0]["id"] == (first if generation == 1 else corrected)
+                adapter.on_event(session, {"type": "output_transcript", "text": "Ранее найденный ответ"})
+                adapter.on_event(session, {"type": "turn_complete"})
+                await store._knowledge_context_journal.task
+
+            for i in range(9):
+                store.append_source_event(actor, session.state["source_id"], "input_transcript", f"Другая тема {i}")
+                store.append_source_event(actor, session.state["source_id"], "output_transcript", f"Ответ {i}")
+                store.append_source_event(actor, session.state["source_id"], "turn_complete")
+            adapter.on_stopped(session)
+            await store._knowledge_context_journal.aclose()
+            assert correction not in str(store.recent_conversation_history(actor, conversation_id))
+            store.close()
+            store = DurableStore(tmp_path)
+            adapter = ProjectsHubLiveAdapter(store, regional_knowledge_factory=factory)
+            restored = adapter.initialize(resource_id=binding, actor={"subject": actor, "tenant_id": workspace},
+                                          model="gemini-3.8-live", conversation_id=conversation_id)
+            assert "resume_handle" not in restored
+            assert restored["context"]["regional_knowledge_context"]["status"] == "context_gap"
+            session = SimpleNamespace(state=restored["state"], id="after-cold-restore", tool_feedback_generation=1)
+
+            candidates = await execute(adapter, session, {
+                "id": "list-old", "name": "knowledge_fetch", "args": {"recall": {}}})
+            assert candidates["status"] == "computed"
+            assert len(calls) == 2  # No RKB replay or search while listing PH-local refs.
+            assert "evidence" not in candidates and "Old evidence" not in str(candidates)
+            assert first not in str(candidates) and corrected not in str(candidates)
+            ref, = next(item["refs"] for item in candidates["recall_candidates"]
+                        if item["question_excerpt"] == correction)
+            fetch = {"name": "knowledge_fetch", "args": {"recall": {"ref": ref}}}
+            result = await execute(adapter, session, {**fetch, "id": "fetch-current"})
+            assert calls[-1]["operation"] == "fetch" and calls[-1]["id"] == corrected
+            assert result["evidence"][0]["text"] == "Current evidence"
+
+            other = store.create_conversation(actor, workspace, None)
+            other_binding = ConversationScope(workspace, actor, other["id"]).resource_binding()
+            other_init = adapter.initialize(resource_id=other_binding, actor={"subject": actor, "tenant_id": workspace},
+                                            model="gemini-3.8-live", conversation_id=other["id"])
+            other_session = SimpleNamespace(state=other_init["state"], id="other-conversation")
+            denied = await execute(adapter, other_session, {**fetch, "id": "outside-conversation"})
+            assert denied["context_gap"] and not denied["evidence"] and len(calls) == 3
+
+            revoked = True
+            with pytest.raises(StoreError) as rejected:
+                await execute(adapter, session, {**fetch, "id": "fetch-revoked"})
+            assert rejected.value.code == "FORBIDDEN" and calls[-1]["id"] == corrected
+        finally:
+            store.close()
+
+
 def test_actual_create_app_uses_optional_private_configuration(tmp_path,monkeypatch):
     from projects_hub.app import create_app
     store=DurableStore(tmp_path/'state');boot=store.ensure_dev_workspace('Synthetic')

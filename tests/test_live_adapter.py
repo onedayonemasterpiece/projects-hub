@@ -565,10 +565,17 @@ def test_recent_conversation_history_crosses_live_sources(tmp_path: Path):
         store.append_source_event(actor_id, first["id"], "turn_complete")
         second = store.create_source(actor_id, conversation["id"])
         store.append_source_event(actor_id, second["id"], "input_transcript", "Задача выше")
+        store.mark_source_stopped(actor_id, second["id"])
+        third = store.create_source(actor_id, conversation["id"])
+        store.append_source_event(actor_id, third["id"], "input_transcript", "Новый вопрос")
+        store.append_source_event(actor_id, third["id"], "output_transcript", "Новый ответ")
+        store.append_source_event(actor_id, third["id"], "turn_complete")
         history = store.recent_conversation_history(actor_id, conversation["id"])
         assert history == [
             {"role": "user", "text": "Первая просьба"},
             {"role": "model", "text": "Первый ответ"},
+            {"role": "user", "text": "Новый вопрос"},
+            {"role": "model", "text": "Новый ответ"},
         ]
     finally:
         store.close()
