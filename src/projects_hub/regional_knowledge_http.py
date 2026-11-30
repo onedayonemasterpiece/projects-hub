@@ -117,11 +117,15 @@ class RegionalKnowledgeHttpProvider:
     async def _request(self,body,*,actor_sub,workspace_id,context):
         if (actor_sub,workspace_id)!=(self.binding.actor_sub,self.binding.workspace_id) or not self.current():
             raise RegionalKnowledgeAccessError('knowledge_delegation_unavailable')
-        if time.monotonic()>=context.deadline_monotonic:return failure(context,'deadline_exceeded')
+        fetching = body.get('operation') == 'fetch'
+        if fetching and time.monotonic()>=context.deadline_monotonic:return failure(context,'deadline_exceeded')
         started=time.monotonic();status='unavailable'
         try:
-            async with __import__('asyncio').timeout_at(context.deadline_monotonic):
-                async with self.client.stream('POST',self.endpoint,json=body,headers={
+            timeout = self.client.timeout
+            if not fetching:
+                timeout = httpx.Timeout(connect=timeout.connect, read=None, write=timeout.write, pool=timeout.pool)
+            async with __import__('asyncio').timeout_at(context.deadline_monotonic if fetching else None):
+                async with self.client.stream('POST',self.endpoint,json=body,timeout=timeout,headers={
                         'Authorization':'Bearer '+self._token,'X-RKB-Service':self.service_id,
                         'X-RKB-Service-Credential':self.credential_id,'X-RKB-Service-Epoch':str(self.credential_epoch),
                         'Accept':'application/vnd.rkb.knowledge-search.v2+json'}) as response:

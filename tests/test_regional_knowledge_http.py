@@ -59,6 +59,21 @@ async def test_http_provider_uses_only_dedicated_service_and_exact_bound_actor_c
 
 
 @pytest.mark.asyncio
+async def test_healthy_search_outlives_latency_target():
+    calls=[];context=request_context()
+    async def handler(request):
+        calls.append(request)
+        await asyncio.sleep(2.1)
+        return httpx.Response(200,json=ready(context))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),timeout=2) as client:
+        adapter=RegionalKnowledgeAdapter(provider(client),'usr_test','ws_test')
+        result=await adapter.search('exact query',context=context)
+        assert result==ready(context) and time.monotonic()>context.deadline_monotonic
+        assert len(calls)==1
+        assert calls[0].extensions['timeout']=={'connect':2,'read':None,'write':2,'pool':2}
+
+
+@pytest.mark.asyncio
 async def test_timeout_is_typed_unavailable_and_not_retried():
     calls=[];context=request_context()
     async def handler(request):calls.append(request);raise httpx.ReadTimeout('synthetic private failure')
@@ -126,8 +141,8 @@ async def test_real_optional_factory_is_scoped_revocable_and_constructs_without_
 
 
 @pytest.mark.asyncio
-async def test_tool_lock_wait_budget_and_cancellation_do_not_change_utterance_commit(tmp_path):
-    p=KnowledgeProvider();holder={}
+async def test_tool_lock_wait_does_not_reject_search_or_change_utterance_commit(tmp_path):
+    p=KnowledgeProvider()
     def factory(actor,workspace):return RegionalKnowledgeAdapter(p,actor,workspace)
     store,actor,workspace,adapter,initialized,session=_live_context(tmp_path,factory)
     session.id='session-fixture';session.tool_feedback_generation=4;session.audio_turn_generation=1
@@ -135,11 +150,11 @@ async def test_tool_lock_wait_budget_and_cancellation_do_not_change_utterance_co
         adapter.on_event(session,{'type':'tool_call','calls':[{'name':'knowledge_search','id':'expired'}]})
         started,generation,utt=session.state['_knowledge_call_contexts']['expired']
         session.state['_knowledge_call_contexts']['expired']=(started-3,generation,utt)
-        with pytest.raises(Exception,match='deadline'):
-            await execute(adapter,session,{'id':'expired','name':'knowledge_search','args':{'query':'x'}})
-        assert not p.calls
-        # This mandatory voice commitment remains the existing path even when
-        # the optional downstream search has already missed its deadline.
+        result=await execute(adapter,session,{'id':'expired','name':'knowledge_search','args':{'query':'x'}})
+        assert result['status']=='ok' and result['evidence']
+        assert len(p.calls)==1
+        # A healthy search may wait past the latency target without changing
+        # the mandatory voice commitment.
         assert any(value.get('committed') for value in session.state['_utterances'])
     finally:store.close()
 

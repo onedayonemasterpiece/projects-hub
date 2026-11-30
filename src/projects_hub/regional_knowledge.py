@@ -269,8 +269,6 @@ class RegionalKnowledgeAdapter:
                     or len(set(document_ids)) != len(document_ids)):
                 raise RegionalKnowledgeInputError('knowledge_document_ids_invalid')
         context=context or KnowledgeReadContext(uuid4().hex,0,time.monotonic()+2)
-        if time.monotonic()>=context.deadline_monotonic:
-            raise RegionalKnowledgeUnavailable('knowledge_deadline_exceeded')
 
         try:
             result = await self.provider.search_evidence(
@@ -292,7 +290,7 @@ class RegionalKnowledgeAdapter:
 
         normalized=normalize_knowledge_search(result,max_evidence=limit)
         if (normalized['request_id']!=context.request_id or normalized['turn_generation']!=context.turn_generation
-                or normalized['min_data_seq']!=context.min_data_seq or time.monotonic()>=context.deadline_monotonic):
+                or normalized['min_data_seq']!=context.min_data_seq):
             raise RegionalKnowledgeUnavailable('knowledge_context_gap')
         return normalized
 

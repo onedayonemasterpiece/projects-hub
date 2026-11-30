@@ -57,10 +57,13 @@ and reason, actual observed data/projection sequences, requested minimum sequenc
 prior-write-pending, context gap and continuation. Failures never become empty
 hybrid success. Hybrid retrieval is required for normal product acceptance;
 `lexical_degraded` is explicit degradation. Source text is preserved exactly and
-opaque evidence IDs/revisions stay attached. The same absolute 2-second monotonic
-deadline begins when the shared framework observes the tool call, including time
-waiting for its tool lock. New turns/Stop/cancellation retire pending optional reads;
-late generation results cannot reach the model. There is no automatic search retry.
+opaque evidence IDs/revisions stay attached. Search latency is measured, not a
+reason to reject a healthy current request after two seconds. The existing
+deadline field remains in the v2/v3 wire; exact fetch alone enforces the absolute
+2-second deadline from tool receipt (including lock wait). Search retains the
+existing connect/write/pool timeouts, without a read-time cutoff. New turns,
+Stop and cancellation retire pending optional reads; the PH adapter withholds
+late-generation evidence. There is no automatic search retry.
 
 The mandatory existing utterance commitment still happens before tool execution.
 Optional evidence context is coalesced into the existing source-event journal by
