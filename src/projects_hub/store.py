@@ -26,6 +26,10 @@ def _now_ms() -> int:
     return round(time.time() * 1000)
 
 
+def native_live_turn_id(session_id: str, suffix: str) -> str:
+    return "turn_live_" + hashlib.sha256(f"{session_id}:{suffix}".encode()).hexdigest()[:40]
+
+
 class DurableStore:
     """Single-host durable substrate for the first DevCoveer vertical.
 
@@ -2864,7 +2868,7 @@ class DurableStore:
         with self._lock:
             self.get_conversation(actor_id, conversation_id)
             rows = self.db.execute(
-                """SELECT e.kind,e.text
+                """SELECT e.source_id,e.kind,e.text
                    FROM source_events e
                    JOIN sources s ON s.id=e.source_id
                    WHERE s.conversation_id=? AND s.actor_id=?
@@ -2899,7 +2903,11 @@ class DurableStore:
             active_text = ""
             current_turn.clear()
 
+        previous_source = None
         for row in rows:
+            if row["source_id"] != previous_source:
+                discard_turn()
+                previous_source = row["source_id"]
             kind = str(row["kind"])
             if kind == "turn_complete":
                 complete_turn()

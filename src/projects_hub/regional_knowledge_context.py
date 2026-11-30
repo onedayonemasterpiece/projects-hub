@@ -4,7 +4,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
+
+from .regional_knowledge import RegionalKnowledgeAccessError, RegionalKnowledgeInputError
+from .store import native_live_turn_id
 
 _LOG=logging.getLogger(__name__)
 
@@ -86,4 +90,44 @@ def checkpoint(store,*,session,context,tool_call_id,utterance,query,result):
         observed_data_seq=result['observed_data_seq'],observed_projection_seq=result['observed_projection_seq'],
         result_sha256=hashlib.sha256(canonical(result)).hexdigest(),
         evidence_refs=[{'id':item['id'],'metadata':item.get('metadata')} for item in result['evidence']],
+        question_excerpt=str(utterance.get('canonical_text') or '')[:700],
         disposition='computed'))
+
+def recall_context(store, state, ref=None):
+    """Project prior computed refs, or resolve one PH locator without issuing RKB data."""
+    event_id = ordinal = None
+    if ref is not None:
+        match = re.fullmatch(r"([1-9][0-9]{0,18}):([0-4])", ref) if isinstance(ref, str) else None
+        if not match:
+            raise RegionalKnowledgeInputError("knowledge_recall_ref_invalid")
+        event_id, ordinal = match.groups()
+    actor, workspace, conversation = (state[k] for k in ("actor_id", "workspace_id", "conversation_id"))
+    with store._lock:
+        if store.get_conversation(actor, conversation)["workspace_id"] != workspace:
+            raise RegionalKnowledgeAccessError("knowledge_delegation_unavailable")
+        rows = store.db.execute("""SELECT e.id,e.source_id,e.text FROM source_events e
+            JOIN sources s ON s.id=e.source_id
+            WHERE s.actor_id=? AND s.workspace_id=? AND s.conversation_id=?
+              AND e.kind='knowledge_context_v2' AND (? IS NULL OR e.id=?)
+              AND json_extract(e.text,'$.disposition')='computed'
+              AND EXISTS (SELECT 1 FROM json_each(e.text,'$.evidence_refs') r
+                          WHERE json_extract(r.value,'$.id') LIKE 'rkb:passage:v1:%')
+              AND EXISTS (SELECT 1 FROM source_events u WHERE u.source_id=e.source_id
+                          AND u.kind='utterance_committed'
+                          AND json_extract(u.text,'$.utterance_id')=json_extract(e.text,'$.utterance_id'))
+            ORDER BY e.id DESC LIMIT 8""", (actor, workspace, conversation, event_id, event_id)).fetchall()
+        candidates = []
+        for row in rows:
+            record = json.loads(row["text"])
+            refs = {str(i): item["id"] for i, item in enumerate(record["evidence_refs"])
+                    if item["id"].startswith("rkb:passage:v1:")}
+            if event_id is not None:
+                return refs.get(ordinal)
+            message = store.db.execute("""SELECT text FROM conversation_timeline_messages
+                WHERE actor_id=? AND workspace_id=? AND conversation_id=? AND source_id=?
+                  AND turn_id=? AND role='user'""", (actor, workspace, conversation, row["source_id"],
+                native_live_turn_id(record["session_id"], record["utterance_id"]))).fetchone()
+            label = (message["text"] if message else record.get("question_excerpt")) or ""
+            candidates.append({"question_excerpt": label[:700] or None,
+                               "refs": [f"{row['id']}:{i}" for i in refs]})
+        return candidates if event_id is None else None

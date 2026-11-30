@@ -37,7 +37,7 @@ from .live_resources import ConversationScope
 from .logging_config import live_diagnostic_scalars
 from .runtime_versions import loaded_live_sdk
 from .readiness import ReadinessService
-from .store import DurableStore, StoreError
+from .store import DurableStore, StoreError, native_live_turn_id
 from .live_capabilities import BUNDLES, ROUTER, PREFERENCES, OVERLAYS
 
 log = logging.getLogger("projects_hub.live")
@@ -686,6 +686,8 @@ def _functions(
                     "type": "object",
                     "properties": {
                         "id": {"type": "string", "description": "Opaque passage id or next_id from knowledge_search/fetch."},
+                        "recall": {"type": "object", "description": "Use alone to find prior source refs; with ref, fetch one currently authorized passage.",
+                            "properties": {"ref": {"type": "string"}}},
                         "source_id": {"type": "string", "description": "Source UUID from authorized evidence."},
                         "page_start": {"type": "integer", "minimum": 0, "maximum": 2499},
                         "page_end": {"type": "integer", "minimum": 0, "maximum": 2499},
@@ -995,6 +997,7 @@ SYSTEM_INSTRUCTION = """# ROLE
 # REGIONAL KNOWLEDGE
 - knowledge_search и knowledge_fetch доступны только по текущему user-authorized grant к RKB. Сначала ищи на языке вопроса, читай фактический текст и проверяй все части, лица, отрицания и источник; по названной книге используй document_ids из уже прочитанной выдачи.
 - При пробеле делай лишь один осмысленный шаг: knowledge_fetch по next_id/id или соседним страницам либо отдельный поиск на языке источника; не смешивай языки. Не более 6 последовательных RKB-вызовов, остановись, когда достаточно доказательств.
+- Если прежний источник выпал из контекста, используй knowledge_fetch с recall: {} для списка прежних вопросов и локальных refs, затем recall: {ref: выбранный ref} для актуального чтения. Это только ранее найденные кандидаты (computed), не доказательство прочтения/озвучивания; без точного совпадения уточни вопрос.
 - Ответ 1–4 предложения на языке пользователя, ссылки на все использованные источники (автор, книга, год, печатная страница/скан), расхождения явно. Отсутствие результата не доказывает ложность; при сбое честно назови недоступность.
 - Projects Hub token не является Knowledge token; доступ и ACL проверяет сам Knowledge resource.
 - Contract v2: status, reason, context_gap и prior_write_pending обязательны. unavailable/cancelled/denied/context_gap не означают отсутствие знаний. lexical_degraded не является подтверждённым hybrid ответом. Не перезапускай поиск автоматически; уточняй или осмысленно переформулируй только по задаче человека.
@@ -1351,11 +1354,11 @@ class ProjectsHubLiveAdapter:
         utterance = self._semantic_utterance(session) or state.get("_native_ended_utterance") or current
         if utterance:
             source_id = utterance["source_id"]
-            identity = session.id + ":" + utterance["id"]
+            suffix = utterance["id"]
         else:
             source_id = state["source_id"]
-            identity = session.id + ":greeting:" + str(state.get("_native_greeting_turn", 0))
-        turn = {"source_id": source_id, "turn_id": "turn_live_" + hashlib.sha256(identity.encode()).hexdigest()[:40]}
+            suffix = "greeting:" + str(state.get("_native_greeting_turn", 0))
+        turn = {"source_id": source_id, "turn_id": native_live_turn_id(session.id, suffix)}
         if utterance:
             turn["utterance_id"] = utterance["id"]
         if kind in {"audio", "output_transcript"}:
@@ -3194,6 +3197,18 @@ class ProjectsHubLiveAdapter:
                         and generation==getattr(session,'tool_feedback_generation',0))
                 from .regional_knowledge_http import failure
                 if not current():return failure(context,'context_gap',status='cancelled')
+                if name == 'knowledge_fetch' and 'recall' in args:
+                    selector = args["recall"]
+                    if (set(args) != {"recall"} or type(selector) is not dict or set(selector) - {"ref"}
+                            or ("ref" in selector and not isinstance(selector["ref"], str))):
+                        raise RegionalKnowledgeInputError("knowledge_recall_selector_invalid")
+                    from .regional_knowledge_context import recall_context
+                    restored = recall_context(self.store, state, selector.get("ref"))
+                    if not restored:
+                        return failure(context, "evidence_context_unavailable")
+                    if "ref" not in selector:
+                        return {"status": "computed", "recall_candidates": restored}
+                    args = {"id": restored}
                 if name == 'knowledge_search':
                     operation=adapter.search(args.get('query',''),max_evidence=args.get('max_evidence',3),
                         document_ids=args.get('document_ids'),context=context)

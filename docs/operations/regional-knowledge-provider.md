@@ -75,8 +75,14 @@ audible ACK. Busy/failing checkpoints leave an explicit context gap and cannot
 block the canonical utterance journal indefinitely. On a new/rebuilt model context,
 old evidence is not reissued without current RKB authority: the initial context
 explicitly reports `evidence_context_unavailable`. Provider handles and nearby
-transcripts are not evidence recovery. There is no claim of automatic evidence
-revalidation/replay across process restart.
+transcripts are not evidence recovery. On demand, `knowledge_fetch(recall={})`
+lists the most recent eight computed journal records with exact passage refs,
+using only current-conversation user question excerpts and PH-local locators.
+An unavailable question label stays null; no old RKB text or metadata is
+replayed. `knowledge_fetch(recall={ref: ...})` resolves one scoped locator and
+uses the existing exact RKB fetch with current authorization, including after
+Stop/Start or provider compression. Missing, revoked or revised evidence is not
+replaced with another source. There is no automatic evidence replay at startup.
 
 Observed running PH release when this work began: `aacce79d010a91a694cdd0a033953d87c9ae0141`
 from the actual systemd process working directory/command. It is an ancestor of
