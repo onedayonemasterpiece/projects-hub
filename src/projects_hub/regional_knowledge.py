@@ -88,7 +88,7 @@ class RegionalKnowledgeProvider(Protocol):
 
 
 def _bounded_scalar_tree(value: Any, *, depth: int = 0) -> Any:
-    if depth > 5:
+    if depth > 5 and isinstance(value, (dict, list)):
         raise RegionalKnowledgeContractError("knowledge_metadata_too_deep")
     if value is None or isinstance(value, (bool, int, float)):
         if isinstance(value,float) and not math.isfinite(value):

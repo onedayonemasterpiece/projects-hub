@@ -379,3 +379,15 @@ def test_p1b_rule_is_emitted_once_in_actual_mira_knowledge_instructions(tmp_path
         assert all(marker not in tool["description"] for tool in emitted["functions"])
     finally:
         store.close()
+
+
+def test_metadata_keeps_scalar_leaves_in_deepest_allowed_container():
+    from projects_hub.regional_knowledge import _bounded_metadata
+
+    metadata = {"source_provenance": {"catalog": {"catalog": {
+        "identifiers": [{"type": "isbn", "value": "fixture-isbn"}]
+    }}}}
+    assert _bounded_metadata(metadata) == metadata
+    metadata["source_provenance"]["catalog"]["catalog"]["identifiers"][0]["value"] = {"extra": "nested"}
+    with pytest.raises(RegionalKnowledgeContractError, match="knowledge_metadata_too_deep"):
+        _bounded_metadata(metadata)
